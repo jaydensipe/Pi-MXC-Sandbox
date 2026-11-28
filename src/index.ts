@@ -208,12 +208,15 @@ export default function mxcSandboxExtension(pi: ExtensionAPI) {
 
 	// 2. Override built-in `powershell` tool so it NEVER runs unsandboxed in either backend.
 	const basePowerShellDef = createPowerShellToolDefinition(process.cwd());
+	const initialPowerShellGuideline = initialPolicy.powershellIsCore
+		? "Commands run inside a Windows MXC sandbox. Shell is PowerShell 7 (pwsh; supports && and ||)."
+		: "Commands run inside a Windows MXC sandbox. Shell is Windows PowerShell 5.1 (no && operator; chain with ; or check $LASTEXITCODE).";
 	pi.registerTool({
 		...basePowerShellDef,
 		defaultActive: initialPolicy.backend === "processcontainer",
 		promptGuidelines: [
 			...(basePowerShellDef.promptGuidelines ?? []),
-			"Commands run inside a Windows MXC sandbox. Shell is Windows PowerShell 5.1 (no && operator; chain with ; or check $LASTEXITCODE).",
+			initialPowerShellGuideline,
 		],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const effectiveCwd = ctx?.cwd ?? process.cwd();
@@ -323,9 +326,12 @@ export default function mxcSandboxExtension(pi: ExtensionAPI) {
 		} else {
 			const modeLabel = sandbox.readOnly ? "read-only" : "read-write inside workspace only";
 			const netLabel = sandbox.allowNetwork ? "network allowed" : "network egress denied";
+			const shellLabel = sandbox.powershellIsCore
+				? "PowerShell 7 (`pwsh` — supports `&&` and `||`)"
+				: "Windows PowerShell 5.1 — chain commands with `;` instead of `&&`";
 			note =
 				`\n\n[MXC ProcessContainer active: ${modeLabel}; ${netLabel}; ` +
-				`use the \`powershell\` tool (Windows PowerShell 5.1 — chain commands with \`;\` instead of \`&&\`). ` +
+				`use the \`powershell\` tool (${shellLabel}). ` +
 				`Workspace root: ${sandbox.workspaceRoot}]`;
 		}
 
@@ -361,6 +367,7 @@ export default function mxcSandboxExtension(pi: ExtensionAPI) {
 					? `IsolationSession: ${isoMeta ? `active (user=${isoMeta.agentUserName})` : "standby (starts on first shell command)"}`
 					: `Tier: ${support.isolationTier ?? "processcontainer"} | Network egress: ${sandbox.allowNetwork ? "allow" : "deny"} | Host loopback: ${sandbox.allowHostLoopback ? "allow" : "deny"}`,
 				`Mode: ${sandbox.readOnly ? "read-only" : "read-write (workspace)"}`,
+				`PowerShell: ${sandbox.powershellExe} (${sandbox.powershellIsCore ? "PowerShell 7" : "Windows PowerShell 5.1"})`,
 				`Workspace: ${sandbox.workspaceRoot}`,
 				`Read/write roots (file tools): ${sandbox.readwriteRoots.join(", ")}`,
 				`Denied paths (${sandbox.deniedPaths.length}): ${sandbox.deniedPaths.slice(0, 6).join(", ")}${sandbox.deniedPaths.length > 6 ? ", ..." : ""}`,

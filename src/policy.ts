@@ -12,6 +12,8 @@ export interface SandboxUserConfig {
 	backend?: MxcBackend;
 	/** Global read-only mode (default: false; forces processcontainer for kernel read-only enforcement). */
 	readOnly?: boolean;
+	/** Optional path to PowerShell 7 (`pwsh.exe`). Auto-detects `C:\Program Files\PowerShell\7\pwsh.exe` if unset, falling back to Windows PowerShell 5.1. */
+	pwshPath?: string;
 	/** Additional paths readable by both Pi file tools and MXC shell commands. */
 	extraReadonlyPaths?: string[];
 	/** Additional paths readable and writable by both Pi file tools and MXC shell commands. */
@@ -38,6 +40,10 @@ export interface ResolvedSandboxPolicy {
 	allowHostLoopback: boolean;
 	workspaceRoot: string;
 	sandboxTempDir: string;
+	/** Resolved PowerShell executable (`pwsh.exe` if configured/installed, else Windows PowerShell 5.1). */
+	powershellExe: string;
+	/** True when `powershellExe` is PowerShell 7+ (`pwsh.exe`). */
+	powershellIsCore: boolean;
 	/** Canonical paths Pi's write/edit tools and MXC shell may read+write. */
 	readwriteRoots: string[];
 	/** Canonical paths Pi's read/grep/find/ls tools may read (superset includes readwriteRoots). */
@@ -227,6 +233,34 @@ function parseBackend(value: unknown): MxcBackend | undefined {
 	return undefined;
 }
 
+function resolvePowerShellExe(configuredPath?: string): { exe: string; isCore: boolean } {
+	const candidates = [
+		process.env.PI_MXC_PWSH?.trim(),
+		configuredPath?.trim(),
+		"C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+		"C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe",
+	];
+	for (const candidate of candidates) {
+		if (!candidate) continue;
+		try {
+			if (fs.existsSync(candidate)) {
+				const real = resolveRealPath(candidate);
+				return {
+					exe: real,
+					isCore: path.basename(real).toLowerCase() === "pwsh.exe",
+				};
+			}
+		} catch {
+			// Ignore unreadable candidates and keep falling back
+		}
+	}
+	const systemRoot = process.env.SystemRoot || "C:\\Windows";
+	return {
+		exe: path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+		isCore: false,
+	};
+}
+
 export function resolveSandboxPolicy(
 	cwd: string,
 	sandboxTempDir: string,
@@ -281,6 +315,13 @@ export function resolveSandboxPolicy(
 		.map(resolveRealPath);
 
 	const deniedPaths = buildDeniedPaths(workspaceRoot);
+	const powershell = resolvePowerShellExe(config.pwshPath);
+	const powershellDir = path.dirname(powershell.exe);
+	const powershellRoPaths =
+		powershell.isCore &&
+		!deniedPaths.some((denied) => isPathInside(denied, powershellDir) || isPathInside(powershellDir, denied))
+			? [powershellDir]
+			: [];
 	const readwriteRoots = readOnly
 		? dedupePaths([realTemp])
 		: dedupePaths([workspaceRoot, realTemp, ...extraRw]);
@@ -290,6 +331,7 @@ export function resolveSandboxPolicy(
 			? dedupePaths([
 					...(readOnly ? [workspaceRoot] : []),
 					...extraRo,
+					...powershellRoPaths,
 					...discoverMxcToolchainReadonlyPaths(deniedPaths),
 				])
 			: dedupePaths([...(readOnly ? [workspaceRoot] : []), ...extraRo]);
@@ -302,6 +344,8 @@ export function resolveSandboxPolicy(
 		allowHostLoopback,
 		workspaceRoot,
 		sandboxTempDir: realTemp,
+		powershellExe: powershell.exe,
+		powershellIsCore: powershell.isCore,
 		readwriteRoots,
 		fileToolReadRoots,
 		mxcReadonlyPaths,

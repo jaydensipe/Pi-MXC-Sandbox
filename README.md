@@ -7,7 +7,7 @@ Windows 11 MXC (`@microsoft/mxc-sdk`) sandboxing extension for Pi (`@earendil-wo
 | Backend | Default for | Shell | Containment |
 |---|---|---|---|
 | `isolation_session` | Normal read-write sessions | Real Git Bash (`bash`) + sandboxed `powershell` | Ephemeral standard Windows user + isolated session; kernel-blocks `%USERPROFILE%` and `C:\` system writes while preserving bare-metal CPU/SSD/GPU throughput |
-| `processcontainer` | `--mxc-readonly` / `readOnly: true` | Sandboxed Windows PowerShell 5.1 | Strict filesystem allowlist + default-deny network |
+| `processcontainer` | `--mxc-readonly` / `readOnly: true` | Sandboxed PowerShell (`pwsh.exe` if configured/installed, else Windows PowerShell 5.1) | Strict filesystem allowlist + default-deny network |
 
 Pi's built-in file tools (`read`, `write`, `edit`, `grep`, `find`, `ls`) are also canonical-path (`realpath`) checked against workspace boundaries and sensitive paths (`~/.pi`, `~/.ssh`, `~/.aws`, browser profiles, `.env*`, `.git/hooks`, `.git/config`, etc.).
 
@@ -17,8 +17,8 @@ Pi's built-in file tools (`read`, `write`, `edit`, `grep`, `find`, `ls`) are als
 - **CLI flags**:
   - `--mxc-backend <isolation_session|processcontainer>`
   - `--mxc-readonly` (enforces read-only via `processcontainer`)
-- **Environment variables**: `PI_MXC_BACKEND`, `PI_MXC_READONLY=1`, `PI_MXC_SANDBOX=0` (or `false` to disable)
-- **Optional config**: `~/.pi/agent/mxc-sandbox.json` (global `backend`, `readOnly`, `extraReadonlyPaths`, `extraReadwritePaths`, and per-workspace overrides under `workspaces`).
+- **Environment variables**: `PI_MXC_BACKEND`, `PI_MXC_READONLY=1`, `PI_MXC_PWSH` (path to `pwsh.exe`), `PI_MXC_SANDBOX=0` (or `false` to disable)
+- **Optional config**: `~/.pi/agent/mxc-sandbox.json` (global `backend`, `readOnly`, `pwshPath`, `extraReadonlyPaths`, `extraReadwritePaths`, and per-workspace overrides under `workspaces`). When `pwshPath` (or `PI_MXC_PWSH`, or `C:\Program Files\PowerShell\7\pwsh.exe`) points to a portable/installed `pwsh.exe`, its directory is automatically granted read-only access in `processcontainer` mode.
 
 ## Runtime Status File
 

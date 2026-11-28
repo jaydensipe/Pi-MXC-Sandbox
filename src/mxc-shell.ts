@@ -40,11 +40,6 @@ function isSecretEnvKey(key: string): boolean {
 	return SECRET_ENV_PATTERNS.some((re) => re.test(key));
 }
 
-function getWindowsPowerShellExe(): string {
-	const systemRoot = process.env.SystemRoot || "C:\\Windows";
-	return path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-}
-
 export function findGitBashExe(): string | null {
 	const candidates = [
 		"C:\\Program Files\\Git\\bin\\bash.exe",
@@ -56,12 +51,16 @@ export function findGitBashExe(): string | null {
 	return null;
 }
 
-function buildEncodedPowerShellCommand(script: string, useCallPrefix = false): string {
+function buildEncodedPowerShellCommand(
+	script: string,
+	powershellExe: string,
+	useCallPrefix = false,
+): string {
 	const suffix = script.endsWith("`") ? "" : WINDOWS_POWERSHELL_EXIT_SUFFIX;
 	const fullScript = `${UTF8_OUTPUT_PREFIX}${script}${suffix}`;
 	const encoded = Buffer.from(fullScript, "utf16le").toString("base64");
 	const prefix = useCallPrefix ? "call " : "";
-	return `${prefix}"${getWindowsPowerShellExe()}" -NoProfile -NonInteractive -InputFormat None -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand ${encoded}`;
+	return `${prefix}"${powershellExe}" -NoLogo -NoProfile -NonInteractive -InputFormat None -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand ${encoded}`;
 }
 
 function forwardSafePiEnv(env: Record<string, string>, callerEnv?: NodeJS.ProcessEnv): void {
@@ -91,6 +90,8 @@ function buildProcessContainerEnvironment(
 		GIT_CONFIG_KEY_0: "safe.directory",
 		GIT_CONFIG_VALUE_0: "*",
 		PYTHONUTF8: "1",
+		POWERSHELL_UPDATECHECK: "Off",
+		POWERSHELL_TELEMETRY_OPTOUT: "1",
 	};
 	forwardSafePiEnv(env, callerEnv);
 	return env;
@@ -102,6 +103,8 @@ function buildIsolationSessionEnvironment(callerEnv?: NodeJS.ProcessEnv): Record
 		GIT_CONFIG_KEY_0: "safe.directory",
 		GIT_CONFIG_VALUE_0: "*",
 		PYTHONUTF8: "1",
+		POWERSHELL_UPDATECHECK: "Off",
+		POWERSHELL_TELEMETRY_OPTOUT: "1",
 	};
 	forwardSafePiEnv(env, callerEnv);
 	return env;
@@ -312,7 +315,7 @@ export function createMxcPowerShellOperations(
 
 			const request: ContainerRequest = {
 				containment: { type: "process" },
-				command: buildEncodedPowerShellCommand(command, false),
+				command: buildEncodedPowerShellCommand(command, sandbox.powershellExe, false),
 				workingDirectory: realCwd,
 				filesystem: {
 					readwritePaths: sandbox.readwriteRoots,
@@ -404,7 +407,7 @@ export function createMxcIsolationPowerShellOperations(
 			const { containerId } = await session.ensureStarted();
 
 			const proc = await spawnInContainer(containerId, {
-				command: buildEncodedPowerShellCommand(command, true),
+				command: buildEncodedPowerShellCommand(command, sandbox.powershellExe, true),
 				workingDirectory: realCwd,
 				inheritDefaultEnvironment: true,
 				environment: buildIsolationSessionEnvironment(env),
