@@ -22,6 +22,53 @@ import {
 
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const WRITE_TOOLS = new Set(["write", "edit"]);
+const STATUS_RUN_DIR = path.join(os.homedir(), ".pi", "agent", "run");
+const STATUS_FILE_RE = /^mxc-sandbox-(\d+)\.json$/;
+
+interface MxcSandboxRuntimeStatus {
+	version: 1;
+	pid: number;
+	agentId: string | null;
+	cwd: string;
+	workspaceRoot: string;
+	backend: ResolvedSandboxPolicy["backend"];
+	readOnly: boolean;
+	allowNetwork: boolean;
+	sessionState: "standby" | "active";
+	agentUserName: string | null;
+	startedAt: string;
+	updatedAt: string;
+}
+
+function isPidAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException)?.code === "EPERM";
+	}
+}
+
+function pruneStaleStatusFiles(): void {
+	try {
+		if (!fs.existsSync(STATUS_RUN_DIR)) return;
+		for (const entry of fs.readdirSync(STATUS_RUN_DIR)) {
+			const match = STATUS_FILE_RE.exec(entry);
+			if (!match) continue;
+			const pid = Number(match[1]);
+			if (pid !== process.pid && !isPidAlive(pid)) {
+				try {
+					fs.rmSync(path.join(STATUS_RUN_DIR, entry), { force: true });
+				} catch {
+					// Best-effort cleanup
+				}
+			}
+		}
+	} catch {
+		// Best-effort cleanup
+	}
+}
 
 export default function mxcSandboxExtension(pi: ExtensionAPI) {
 	if (process.platform !== "win32") {
@@ -40,7 +87,55 @@ export default function mxcSandboxExtension(pi: ExtensionAPI) {
 	});
 
 	const sandboxTempDir = path.join(os.tmpdir(), `pi-mxc-${process.pid}-${Date.now().toString(36)}`);
-	const isoSession = new IsolationSessionManager();
+	const statusFilePath = path.join(STATUS_RUN_DIR, `mxc-sandbox-${process.pid}.json`);
+	const startedAtIso = new Date().toISOString();
+	let activeStatusCwd: string | null = null;
+
+	const writeRuntimeStatus = (sandbox: ResolvedSandboxPolicy, cwd: string, agentUserName?: string | null) => {
+		try {
+			fs.mkdirSync(STATUS_RUN_DIR, { recursive: true });
+			const resolvedUser = agentUserName ?? isoSession.getMetadata()?.agentUserName ?? null;
+			const record: MxcSandboxRuntimeStatus = {
+				version: 1,
+				pid: process.pid,
+				agentId: process.env.PI_MXC_PASEO_AGENT_ID?.trim() || null,
+				cwd,
+				workspaceRoot: sandbox.workspaceRoot,
+				backend: sandbox.backend,
+				readOnly: sandbox.readOnly,
+				allowNetwork: sandbox.allowNetwork,
+				sessionState: sandbox.backend === "isolation_session" ? (resolvedUser ? "active" : "standby") : "active",
+				agentUserName: resolvedUser,
+				startedAt: startedAtIso,
+				updatedAt: new Date().toISOString(),
+			};
+			const tmpPath = `${statusFilePath}.tmp`;
+			fs.writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+			fs.renameSync(tmpPath, statusFilePath);
+		} catch {
+			// Best-effort status reporting
+		}
+	};
+
+	const removeRuntimeStatus = () => {
+		try {
+			fs.rmSync(statusFilePath, { force: true });
+		} catch {
+			// Best-effort cleanup
+		}
+	};
+
+	const isoSession = new IsolationSessionManager({
+		onStarted: (meta) => {
+			const cwd = activeStatusCwd ?? process.cwd();
+			const sandbox = getPolicy(cwd);
+			if (!sandbox.disabled) {
+				writeRuntimeStatus(sandbox, cwd, meta.agentUserName);
+			}
+		},
+	});
+
+	process.once("exit", removeRuntimeStatus);
 
 	let cachedPolicy: ResolvedSandboxPolicy | null = null;
 	let cachedCwd: string | null = null;
@@ -75,6 +170,9 @@ export default function mxcSandboxExtension(pi: ExtensionAPI) {
 
 	// Fail closed at startup if the configured MXC backend isn't supported.
 	assertMxcSupported(initialPolicy.backend);
+	activeStatusCwd = process.cwd();
+	pruneStaleStatusFiles();
+	writeRuntimeStatus(initialPolicy, activeStatusCwd);
 
 	// 1. Override built-in `bash` tool:
 	//    - isolation_session: runs real Git Bash inside an ephemeral isolated Windows user session.
@@ -132,10 +230,15 @@ export default function mxcSandboxExtension(pi: ExtensionAPI) {
 	// 3. Configure active shell tools on session start and show footer status.
 	pi.on("session_start", async (_event, ctx) => {
 		const sandbox = getPolicy(ctx.cwd);
-		if (sandbox.disabled) return;
+		if (sandbox.disabled) {
+			removeRuntimeStatus();
+			return;
+		}
 
 		assertMxcSupported(sandbox.backend);
 		fs.mkdirSync(sandbox.sandboxTempDir, { recursive: true });
+		activeStatusCwd = ctx.cwd;
+		writeRuntimeStatus(sandbox, ctx.cwd);
 
 		const active = pi.getActiveTools();
 		let next = [...active];
@@ -231,11 +334,12 @@ export default function mxcSandboxExtension(pi: ExtensionAPI) {
 		};
 	});
 
-	// 7. Clean up IsolationSession + temp dir on shutdown.
+	// 7. Clean up IsolationSession + status file + temp dir on shutdown.
 	pi.on("session_shutdown", async (_event, ctx) => {
 		if (ctx.hasUI) {
 			ctx.ui.setStatus("mxc-sandbox", undefined);
 		}
+		removeRuntimeStatus();
 		await isoSession.dispose();
 		try {
 			fs.rmSync(sandboxTempDir, { recursive: true, force: true });

@@ -17,8 +17,12 @@ Pi's built-in file tools (`read`, `write`, `edit`, `grep`, `find`, `ls`) are als
 - **CLI flags**:
   - `--mxc-backend <isolation_session|processcontainer>`
   - `--mxc-readonly` (enforces read-only via `processcontainer`)
-- **Environment variables**: `PI_MXC_BACKEND`, `PI_MXC_READONLY=1`, `PI_MXC_DISABLED=1`
+- **Environment variables**: `PI_MXC_BACKEND`, `PI_MXC_READONLY=1`, `PI_MXC_SANDBOX=0` (or `false` to disable)
 - **Optional config**: `~/.pi/agent/mxc-sandbox.json` (global `backend`, `readOnly`, `extraReadonlyPaths`, `extraReadwritePaths`, and per-workspace overrides under `workspaces`).
+
+## Runtime Status File
+
+While active, each Pi process writes a JSON status file at `~/.pi/agent/run/mxc-sandbox-<pid>.json` (atomically updated when an `isolation_session` transitions from `standby` to `active`, removed on exit, with dead-PID files pruned at startup). If `PI_MXC_PASEO_AGENT_ID` is set by the host (e.g. Paseo), it is recorded as `agentId` for correlation without being forwarded into sandboxed child shells.
 
 ## Requirements
 

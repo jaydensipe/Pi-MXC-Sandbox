@@ -68,6 +68,7 @@ function forwardSafePiEnv(env: Record<string, string>, callerEnv?: NodeJS.Proces
 	if (!callerEnv) return;
 	for (const [key, value] of Object.entries(callerEnv)) {
 		if (typeof value !== "string") continue;
+		if (key === "PI_MXC_PASEO_AGENT_ID") continue;
 		if (key.startsWith("PI_") && !isSecretEnvKey(key)) {
 			env[key] = value;
 		}
@@ -83,6 +84,8 @@ function buildProcessContainerEnvironment(
 		TMP: sandbox.sandboxTempDir,
 		HOME: sandbox.sandboxTempDir,
 		USERPROFILE: sandbox.sandboxTempDir,
+		LOCALAPPDATA: path.join(sandbox.sandboxTempDir, "AppData", "Local"),
+		APPDATA: path.join(sandbox.sandboxTempDir, "AppData", "Roaming"),
 		GIT_CONFIG_GLOBAL: path.join(sandbox.sandboxTempDir, "gitconfig"),
 		GIT_CONFIG_COUNT: "1",
 		GIT_CONFIG_KEY_0: "safe.directory",
@@ -127,6 +130,11 @@ export class IsolationSessionManager {
 		metadata: IsolationSessionProvisionMetadata;
 	}> | null = null;
 	private disposing = false;
+	private readonly onStarted?: (metadata: IsolationSessionProvisionMetadata) => void;
+
+	constructor(options?: { onStarted?: (metadata: IsolationSessionProvisionMetadata) => void }) {
+		this.onStarted = options?.onStarted;
+	}
 
 	getMetadata(): IsolationSessionProvisionMetadata | null {
 		return this.metadata;
@@ -173,6 +181,12 @@ export class IsolationSessionManager {
 			} catch (err) {
 				await this.dispose(false);
 				throw err;
+			}
+
+			try {
+				this.onStarted?.(prov.metadata);
+			} catch {
+				// Best-effort status callback
 			}
 
 			return { containerId: prov.containerId, metadata: prov.metadata };
@@ -292,7 +306,8 @@ export function createMxcPowerShellOperations(
 
 			const sandbox = getPolicy();
 			const realCwd = validateCwd(cwd, sandbox);
-			fs.mkdirSync(sandbox.sandboxTempDir, { recursive: true });
+			fs.mkdirSync(path.join(sandbox.sandboxTempDir, "AppData", "Local"), { recursive: true });
+			fs.mkdirSync(path.join(sandbox.sandboxTempDir, "AppData", "Roaming"), { recursive: true });
 			const timeoutMs = computeTimeoutMs(timeout);
 
 			const request: ContainerRequest = {
