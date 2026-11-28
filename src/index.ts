@@ -1,0 +1,268 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	createBashToolDefinition,
+	createPowerShellToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import { getPlatformSupport } from "@microsoft/mxc-sdk/v1";
+import {
+	assertMxcSupported,
+	createMxcIsolationBashOperations,
+	createMxcIsolationPowerShellOperations,
+	createMxcPowerShellOperations,
+	IsolationSessionManager,
+} from "./mxc-shell.ts";
+import {
+	checkFileToolPath,
+	resolveSandboxPolicy,
+	type ResolvedSandboxPolicy,
+} from "./policy.ts";
+
+const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const WRITE_TOOLS = new Set(["write", "edit"]);
+
+export default function mxcSandboxExtension(pi: ExtensionAPI) {
+	if (process.platform !== "win32") {
+		return;
+	}
+
+	pi.registerFlag("mxc-readonly", {
+		description: "Run MXC sandbox in read-only mode (uses ProcessContainer to block all workspace writes)",
+		type: "boolean",
+		default: false,
+	});
+
+	pi.registerFlag("mxc-backend", {
+		description: "MXC backend: isolation_session (default, Git Bash) or processcontainer (strict allowlist, PowerShell)",
+		type: "string",
+	});
+
+	const sandboxTempDir = path.join(os.tmpdir(), `pi-mxc-${process.pid}-${Date.now().toString(36)}`);
+	const isoSession = new IsolationSessionManager();
+
+	let cachedPolicy: ResolvedSandboxPolicy | null = null;
+	let cachedCwd: string | null = null;
+	let cachedReadOnlyFlag: boolean | null = null;
+	let cachedBackendFlag: string | undefined;
+
+	function getPolicy(cwd?: string): ResolvedSandboxPolicy {
+		const effectiveCwd = cwd || process.cwd();
+		const readOnlyFlag = pi.getFlag("mxc-readonly") === true;
+		const rawBackendFlag = pi.getFlag("mxc-backend");
+		const backendFlag = typeof rawBackendFlag === "string" && rawBackendFlag.length > 0 ? rawBackendFlag : undefined;
+
+		if (
+			cachedPolicy &&
+			cachedCwd === effectiveCwd &&
+			cachedReadOnlyFlag === readOnlyFlag &&
+			cachedBackendFlag === backendFlag
+		) {
+			return cachedPolicy;
+		}
+		cachedCwd = effectiveCwd;
+		cachedReadOnlyFlag = readOnlyFlag;
+		cachedBackendFlag = backendFlag;
+		cachedPolicy = resolveSandboxPolicy(effectiveCwd, sandboxTempDir, readOnlyFlag, backendFlag);
+		return cachedPolicy;
+	}
+
+	const initialPolicy = getPolicy(process.cwd());
+	if (initialPolicy.disabled) {
+		return;
+	}
+
+	// Fail closed at startup if the configured MXC backend isn't supported.
+	assertMxcSupported(initialPolicy.backend);
+
+	// 1. Override built-in `bash` tool:
+	//    - isolation_session: runs real Git Bash inside an ephemeral isolated Windows user session.
+	//    - processcontainer: disabled fail-closed (Git Bash's msys-2.0.dll fails in BaseContainer).
+	const baseBashDef = createBashToolDefinition(process.cwd());
+	pi.registerTool({
+		...baseBashDef,
+		defaultActive: initialPolicy.backend === "isolation_session",
+		description:
+			initialPolicy.backend === "isolation_session"
+				? baseBashDef.description
+				: "Disabled inside Windows MXC ProcessContainer. Use the powershell tool instead.",
+		promptGuidelines:
+			initialPolicy.backend === "isolation_session"
+				? [
+						...(baseBashDef.promptGuidelines ?? []),
+						"Commands run inside a Windows MXC IsolationSession (ephemeral Windows user; C:\\Users\\<host> and C:\\ system files are protected).",
+					]
+				: undefined,
+		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			const effectiveCwd = ctx?.cwd ?? process.cwd();
+			const sandbox = getPolicy(effectiveCwd);
+			if (sandbox.backend !== "isolation_session") {
+				throw new Error(
+					"MXC sandbox: the bash tool is disabled in ProcessContainer mode because MSYS2/Git Bash cannot run inside Windows BaseContainer. Use the powershell tool instead.",
+				);
+			}
+			const ops = createMxcIsolationBashOperations(isoSession, () => getPolicy(effectiveCwd));
+			const tool = createBashToolDefinition(effectiveCwd, { operations: ops });
+			return tool.execute(toolCallId, params, signal, onUpdate, ctx);
+		},
+	});
+
+	// 2. Override built-in `powershell` tool so it NEVER runs unsandboxed in either backend.
+	const basePowerShellDef = createPowerShellToolDefinition(process.cwd());
+	pi.registerTool({
+		...basePowerShellDef,
+		defaultActive: initialPolicy.backend === "processcontainer",
+		promptGuidelines: [
+			...(basePowerShellDef.promptGuidelines ?? []),
+			"Commands run inside a Windows MXC sandbox. Shell is Windows PowerShell 5.1 (no && operator; chain with ; or check $LASTEXITCODE).",
+		],
+		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			const effectiveCwd = ctx?.cwd ?? process.cwd();
+			const sandbox = getPolicy(effectiveCwd);
+			const ops =
+				sandbox.backend === "isolation_session"
+					? createMxcIsolationPowerShellOperations(isoSession, () => getPolicy(effectiveCwd))
+					: createMxcPowerShellOperations(() => getPolicy(effectiveCwd));
+			const tool = createPowerShellToolDefinition(effectiveCwd, { operations: ops });
+			return tool.execute(toolCallId, params, signal, onUpdate, ctx);
+		},
+	});
+
+	// 3. Configure active shell tools on session start and show footer status.
+	pi.on("session_start", async (_event, ctx) => {
+		const sandbox = getPolicy(ctx.cwd);
+		if (sandbox.disabled) return;
+
+		assertMxcSupported(sandbox.backend);
+		fs.mkdirSync(sandbox.sandboxTempDir, { recursive: true });
+
+		const active = pi.getActiveTools();
+		let next = [...active];
+
+		if (sandbox.backend === "processcontainer") {
+			if (next.includes("bash")) {
+				next = next.filter((name) => name !== "bash");
+				if (!next.includes("powershell")) {
+					next.push("powershell");
+				}
+			}
+		} else {
+			// isolation_session: prefer native Git Bash when powershell was swapped in
+			if (next.includes("powershell") && !next.includes("bash")) {
+				next = next.filter((name) => name !== "powershell");
+				next.push("bash");
+			}
+		}
+
+		if (sandbox.readOnly) {
+			next = next.filter((name) => !WRITE_TOOLS.has(name));
+		}
+		if (next.length !== active.length || next.some((t, i) => t !== active[i])) {
+			pi.setActiveTools(next);
+		}
+
+		if (ctx.hasUI) {
+			const label =
+				sandbox.backend === "isolation_session"
+					? "MXC:ISO"
+					: sandbox.readOnly
+						? "MXC:RO"
+						: "MXC:RW";
+			ctx.ui.setStatus("mxc-sandbox", ctx.ui.theme.fg("accent", label));
+		}
+	});
+
+	// 4. Enforce canonical realpath containment on all built-in file tools (`read`, `write`, `edit`, `grep`, `find`, `ls`).
+	pi.on("tool_call", async (event, ctx) => {
+		const sandbox = getPolicy(ctx.cwd);
+		if (sandbox.disabled) return undefined;
+
+		const isRead = READ_TOOLS.has(event.toolName);
+		const isWrite = WRITE_TOOLS.has(event.toolName);
+		if (!isRead && !isWrite) {
+			return undefined;
+		}
+
+		const rawPath =
+			typeof event.input === "object" && event.input !== null && "path" in event.input
+				? (event.input as { path?: unknown }).path
+				: undefined;
+		const pathStr = typeof rawPath === "string" ? rawPath : undefined;
+
+		const check = checkFileToolPath(pathStr, ctx.cwd, isWrite ? "write" : "read", sandbox);
+		if (!check.allowed) {
+			return { block: true, reason: check.reason };
+		}
+		return undefined;
+	});
+
+	// 5. Route interactive `!` shell commands through the active MXC backend.
+	pi.on("user_bash", async (_event, ctx) => {
+		const sandbox = getPolicy(ctx.cwd);
+		if (sandbox.disabled) return undefined;
+		if (sandbox.backend === "isolation_session") {
+			return { operations: createMxcIsolationBashOperations(isoSession, () => getPolicy(ctx.cwd)) };
+		}
+		return { operations: createMxcPowerShellOperations(() => getPolicy(ctx.cwd)) };
+	});
+
+	// 6. Inform the model cleanly about the active MXC Windows sandbox environment.
+	pi.on("before_agent_start", async (event, ctx) => {
+		const sandbox = getPolicy(ctx.cwd);
+		if (sandbox.disabled) return undefined;
+
+		let note: string;
+		if (sandbox.backend === "isolation_session") {
+			note =
+				`\n\n[MXC IsolationSession active: bash runs under an ephemeral isolated Windows user (C:\\Users\\<host> and C:\\ system files are protected; file tools are restricted to workspace). ` +
+				`Workspace root: ${sandbox.workspaceRoot}]`;
+		} else {
+			const modeLabel = sandbox.readOnly ? "read-only" : "read-write inside workspace only";
+			const netLabel = sandbox.allowNetwork ? "network allowed" : "network egress denied";
+			note =
+				`\n\n[MXC ProcessContainer active: ${modeLabel}; ${netLabel}; ` +
+				`use the \`powershell\` tool (Windows PowerShell 5.1 — chain commands with \`;\` instead of \`&&\`). ` +
+				`Workspace root: ${sandbox.workspaceRoot}]`;
+		}
+
+		return {
+			systemPrompt: `${event.systemPrompt}${note}`,
+		};
+	});
+
+	// 7. Clean up IsolationSession + temp dir on shutdown.
+	pi.on("session_shutdown", async (_event, ctx) => {
+		if (ctx.hasUI) {
+			ctx.ui.setStatus("mxc-sandbox", undefined);
+		}
+		await isoSession.dispose();
+		try {
+			fs.rmSync(sandboxTempDir, { recursive: true, force: true });
+		} catch {
+			// Best-effort cleanup
+		}
+	});
+
+	// 8. Register `/sandbox` status command for inspection.
+	pi.registerCommand("sandbox", {
+		description: "Show MXC Windows sandbox status and active policy",
+		handler: async (_args, ctx: ExtensionContext) => {
+			const sandbox = getPolicy(ctx.cwd);
+			const support = getPlatformSupport();
+			const isoMeta = isoSession.getMetadata();
+			const lines = [
+				`MXC Sandbox: ${sandbox.disabled ? "DISABLED" : "ACTIVE"} | Backend: ${sandbox.backend}`,
+				sandbox.backend === "isolation_session"
+					? `IsolationSession: ${isoMeta ? `active (user=${isoMeta.agentUserName})` : "standby (starts on first shell command)"}`
+					: `Tier: ${support.isolationTier ?? "processcontainer"} | Network egress: ${sandbox.allowNetwork ? "allow" : "deny"} | Host loopback: ${sandbox.allowHostLoopback ? "allow" : "deny"}`,
+				`Mode: ${sandbox.readOnly ? "read-only" : "read-write (workspace)"}`,
+				`Workspace: ${sandbox.workspaceRoot}`,
+				`Read/write roots (file tools): ${sandbox.readwriteRoots.join(", ")}`,
+				`Denied paths (${sandbox.deniedPaths.length}): ${sandbox.deniedPaths.slice(0, 6).join(", ")}${sandbox.deniedPaths.length > 6 ? ", ..." : ""}`,
+				`Active tools: ${pi.getActiveTools().join(", ")}`,
+			];
+			ctx.ui.notify(lines.join("\n"), "info");
+		},
+	});
+}

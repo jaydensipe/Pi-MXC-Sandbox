@@ -1,0 +1,14 @@
+{
+  "name": "mxc-sandbox",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@microsoft/mxc-sdk": "^1.1.0"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  }
+}
