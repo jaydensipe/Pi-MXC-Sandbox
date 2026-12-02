@@ -289,8 +289,6 @@ export function resolveSandboxPolicy(
 
 	const disabled = Boolean(config.disabled || envDisabled);
 	const readOnly = Boolean(readOnlyFlag || envReadOnly || wsOverride?.readOnly || config.readOnly);
-	const allowNetwork = Boolean(wsOverride?.allowNetwork);
-	const allowHostLoopback = Boolean(wsOverride?.allowHostLoopback);
 
 	// Default to isolation_session (real Git Bash + C:\ kernel isolation),
 	// except read-only mode forces processcontainer unless explicitly overridden by CLI/env.
@@ -299,6 +297,11 @@ export function resolveSandboxPolicy(
 	const backend: MxcBackend = readOnly
 		? (parseBackend(backendFlag) ?? envBackend ?? "processcontainer")
 		: (explicitBackend ?? "isolation_session");
+
+	// isolation_session currently provisions with network allowed; allowNetwork / allowHostLoopback
+	// workspace overrides restrict processcontainer egress and host-loopback access.
+	const allowNetwork = backend === "isolation_session" ? true : Boolean(wsOverride?.allowNetwork);
+	const allowHostLoopback = backend === "isolation_session" ? true : Boolean(wsOverride?.allowHostLoopback);
 
 	const extraRw = [
 		...(config.extraReadwritePaths ?? []),
