@@ -1,4 +1,4 @@
-# mxc-sandbox
+# Pi-MXC-Sandbox
 
 Windows 11 MXC (`@microsoft/mxc-sdk`) sandboxing extension for Pi (`@earendil-works/pi-coding-agent`).
 
@@ -22,8 +22,8 @@ Pi's built-in file tools (`read`, `write`, `edit`, `grep`, `find`, `ls`) are als
 Clone into your Pi extensions directory and install dependencies:
 
 ```powershell
-git clone https://github.com/jaydensipe/mxc-sandbox.git "$HOME\.pi\agent\extensions\mxc-sandbox"
-cd "$HOME\.pi\agent\extensions\mxc-sandbox"
+git clone https://github.com/jaydensipe/Pi-MXC-Sandbox.git "$HOME\.pi\agent\extensions\Pi-MXC-Sandbox"
+cd "$HOME\.pi\agent\extensions\Pi-MXC-Sandbox"
 npm install
 ```
 

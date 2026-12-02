@@ -1,11 +1,11 @@
 {
-  "name": "mxc-sandbox",
+  "name": "pi-mxc-sandbox",
   "version": "0.1.0",
   "description": "Windows 11 MXC (@microsoft/mxc-sdk) dual-backend sandboxing extension for Pi coding agent",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jaydensipe/mxc-sandbox.git"
+    "url": "https://github.com/jaydensipe/Pi-MXC-Sandbox.git"
   },
   "private": true,
   "type": "module",
