@@ -124,8 +124,23 @@ export function assertMxcSupported(backend: MxcBackend): void {
 	}
 }
 
+export async function retireIsolationSession(containerId: string): Promise<void> {
+	const id = containerId as ContainerId<"isolation_session">;
+	try {
+		await stopContainer(id);
+	} catch {
+		// Best-effort stop (container may already be stopped or only provisioned)
+	}
+	try {
+		await deprovisionContainer(id);
+	} catch {
+		// Best-effort deprovision
+	}
+}
+
 export class IsolationSessionManager {
 	private containerId: ContainerId<"isolation_session"> | null = null;
+	private retiringContainerId: ContainerId<"isolation_session"> | null = null;
 	private metadata: IsolationSessionProvisionMetadata | null = null;
 	private started = false;
 	private initPromise: Promise<{
@@ -133,10 +148,35 @@ export class IsolationSessionManager {
 		metadata: IsolationSessionProvisionMetadata;
 	}> | null = null;
 	private disposing = false;
-	private readonly onStarted?: (metadata: IsolationSessionProvisionMetadata) => void;
+	private readonly onProvisioned?: (
+		containerId: ContainerId<"isolation_session">,
+		metadata: IsolationSessionProvisionMetadata,
+	) => void;
+	private readonly onStarted?: (
+		containerId: ContainerId<"isolation_session">,
+		metadata: IsolationSessionProvisionMetadata,
+	) => void;
 
-	constructor(options?: { onStarted?: (metadata: IsolationSessionProvisionMetadata) => void }) {
+	constructor(options?: {
+		onProvisioned?: (
+			containerId: ContainerId<"isolation_session">,
+			metadata: IsolationSessionProvisionMetadata,
+		) => void;
+		onStarted?: (
+			containerId: ContainerId<"isolation_session">,
+			metadata: IsolationSessionProvisionMetadata,
+		) => void;
+	}) {
+		this.onProvisioned = options?.onProvisioned;
 		this.onStarted = options?.onStarted;
+	}
+
+	getContainerId(): ContainerId<"isolation_session"> | null {
+		return this.containerId;
+	}
+
+	hasPendingContainer(): boolean {
+		return this.containerId !== null || this.retiringContainerId !== null;
 	}
 
 	getMetadata(): IsolationSessionProvisionMetadata | null {
@@ -179,6 +219,12 @@ export class IsolationSessionManager {
 			this.metadata = prov.metadata;
 
 			try {
+				this.onProvisioned?.(prov.containerId, prov.metadata);
+			} catch {
+				// Best-effort status callback
+			}
+
+			try {
 				await startContainer(prov.containerId);
 				this.started = true;
 			} catch (err) {
@@ -187,7 +233,7 @@ export class IsolationSessionManager {
 			}
 
 			try {
-				this.onStarted?.(prov.metadata);
+				this.onStarted?.(prov.containerId, prov.metadata);
 			} catch {
 				// Best-effort status callback
 			}
@@ -215,17 +261,24 @@ export class IsolationSessionManager {
 		this.initPromise = null;
 
 		if (!id) return;
-		if (wasStarted) {
-			try {
-				await stopContainer(id);
-			} catch {
-				// Best-effort stop
-			}
-		}
+		this.retiringContainerId = id;
 		try {
-			await deprovisionContainer(id);
-		} catch {
-			// Best-effort deprovision
+			if (wasStarted) {
+				try {
+					await stopContainer(id);
+				} catch {
+					// Best-effort stop
+				}
+			}
+			try {
+				await deprovisionContainer(id);
+			} catch {
+				// Best-effort deprovision
+			}
+		} finally {
+			if (this.retiringContainerId === id) {
+				this.retiringContainerId = null;
+			}
 		}
 	}
 }

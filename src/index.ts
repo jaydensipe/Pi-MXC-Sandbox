@@ -13,6 +13,7 @@ import {
 	createMxcIsolationPowerShellOperations,
 	createMxcPowerShellOperations,
 	IsolationSessionManager,
+	retireIsolationSession,
 } from "./mxc-shell.ts";
 import {
 	checkFileToolPath,
@@ -24,6 +25,7 @@ const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const WRITE_TOOLS = new Set(["write", "edit"]);
 const STATUS_RUN_DIR = path.join(os.homedir(), ".pi", "agent", "run");
 const STATUS_FILE_RE = /^mxc-sandbox-(\d+)\.json$/;
+const RETIRING_FILE_RE = /^mxc-sandbox-(\d+)\.retiring-(\d+)\.json$/;
 
 interface MxcSandboxRuntimeStatus {
 	version: 1;
@@ -35,6 +37,7 @@ interface MxcSandboxRuntimeStatus {
 	readOnly: boolean;
 	allowNetwork: boolean;
 	sessionState: "standby" | "active";
+	containerId: string | null;
 	agentUserName: string | null;
 	startedAt: string;
 	updatedAt: string;
@@ -50,18 +53,63 @@ function isPidAlive(pid: number): boolean {
 	}
 }
 
+function safeRm(filePath: string): void {
+	try {
+		fs.rmSync(filePath, { force: true });
+	} catch {
+		// Best-effort cleanup
+	}
+}
+
+function claimAndRetireStaleFile(entryPath: string, origPid: number): void {
+	const claimedPath = path.join(STATUS_RUN_DIR, `mxc-sandbox-${origPid}.retiring-${process.pid}.json`);
+	try {
+		fs.renameSync(entryPath, claimedPath);
+	} catch {
+		// Another process already claimed or removed this file.
+		return;
+	}
+
+	let containerId: string | null = null;
+	try {
+		const raw = fs.readFileSync(claimedPath, "utf8");
+		const parsed = JSON.parse(raw) as Partial<MxcSandboxRuntimeStatus>;
+		if (typeof parsed.containerId === "string" && parsed.containerId.length > 0) {
+			containerId = parsed.containerId;
+		}
+	} catch {
+		// Unreadable or corrupt status file — just remove it below.
+	}
+
+	if (!containerId) {
+		safeRm(claimedPath);
+		return;
+	}
+
+	void retireIsolationSession(containerId).finally(() => {
+		safeRm(claimedPath);
+	});
+}
+
 function pruneStaleStatusFiles(): void {
 	try {
 		if (!fs.existsSync(STATUS_RUN_DIR)) return;
 		for (const entry of fs.readdirSync(STATUS_RUN_DIR)) {
-			const match = STATUS_FILE_RE.exec(entry);
-			if (!match) continue;
-			const pid = Number(match[1]);
-			if (pid !== process.pid && !isPidAlive(pid)) {
-				try {
-					fs.rmSync(path.join(STATUS_RUN_DIR, entry), { force: true });
-				} catch {
-					// Best-effort cleanup
+			const statusMatch = STATUS_FILE_RE.exec(entry);
+			if (statusMatch) {
+				const pid = Number(statusMatch[1]);
+				if (pid !== process.pid && !isPidAlive(pid)) {
+					claimAndRetireStaleFile(path.join(STATUS_RUN_DIR, entry), pid);
+				}
+				continue;
+			}
+
+			const retiringMatch = RETIRING_FILE_RE.exec(entry);
+			if (retiringMatch) {
+				const origPid = Number(retiringMatch[1]);
+				const cleanerPid = Number(retiringMatch[2]);
+				if (cleanerPid !== process.pid && !isPidAlive(cleanerPid)) {
+					claimAndRetireStaleFile(path.join(STATUS_RUN_DIR, entry), origPid);
 				}
 			}
 		}
@@ -91,10 +139,16 @@ export default function mxcSandboxExtension(pi: ExtensionAPI) {
 	const startedAtIso = new Date().toISOString();
 	let activeStatusCwd: string | null = null;
 
-	const writeRuntimeStatus = (sandbox: ResolvedSandboxPolicy, cwd: string, agentUserName?: string | null) => {
+	const writeRuntimeStatus = (
+		sandbox: ResolvedSandboxPolicy,
+		cwd: string,
+		options?: { containerId?: string | null; agentUserName?: string | null; active?: boolean },
+	) => {
 		try {
 			fs.mkdirSync(STATUS_RUN_DIR, { recursive: true });
-			const resolvedUser = agentUserName ?? isoSession.getMetadata()?.agentUserName ?? null;
+			const resolvedContainerId = options?.containerId ?? isoSession.getContainerId() ?? null;
+			const resolvedUser = options?.agentUserName ?? isoSession.getMetadata()?.agentUserName ?? null;
+			const isActive = options?.active ?? isoSession.isActive();
 			const record: MxcSandboxRuntimeStatus = {
 				version: 1,
 				pid: process.pid,
@@ -104,7 +158,8 @@ export default function mxcSandboxExtension(pi: ExtensionAPI) {
 				backend: sandbox.backend,
 				readOnly: sandbox.readOnly,
 				allowNetwork: sandbox.allowNetwork,
-				sessionState: sandbox.backend === "isolation_session" ? (resolvedUser ? "active" : "standby") : "active",
+				sessionState: sandbox.backend === "isolation_session" ? (isActive ? "active" : "standby") : "active",
+				containerId: resolvedContainerId,
 				agentUserName: resolvedUser,
 				startedAt: startedAtIso,
 				updatedAt: new Date().toISOString(),
@@ -118,24 +173,42 @@ export default function mxcSandboxExtension(pi: ExtensionAPI) {
 	};
 
 	const removeRuntimeStatus = () => {
-		try {
-			fs.rmSync(statusFilePath, { force: true });
-		} catch {
-			// Best-effort cleanup
-		}
+		safeRm(statusFilePath);
 	};
 
 	const isoSession = new IsolationSessionManager({
-		onStarted: (meta) => {
+		onProvisioned: (containerId, meta) => {
 			const cwd = activeStatusCwd ?? process.cwd();
 			const sandbox = getPolicy(cwd);
 			if (!sandbox.disabled) {
-				writeRuntimeStatus(sandbox, cwd, meta.agentUserName);
+				writeRuntimeStatus(sandbox, cwd, {
+					containerId,
+					agentUserName: meta.agentUserName,
+					active: false,
+				});
+			}
+		},
+		onStarted: (containerId, meta) => {
+			const cwd = activeStatusCwd ?? process.cwd();
+			const sandbox = getPolicy(cwd);
+			if (!sandbox.disabled) {
+				writeRuntimeStatus(sandbox, cwd, {
+					containerId,
+					agentUserName: meta.agentUserName,
+					active: true,
+				});
 			}
 		},
 	});
 
-	process.once("exit", removeRuntimeStatus);
+	// Only drop the status file on synchronous process exit when no container is still live;
+	// otherwise keep `containerId` on disk so the next startup's `pruneStaleStatusFiles()`
+	// can stop and deprovision the orphaned IsolationSession.
+	process.once("exit", () => {
+		if (!isoSession.hasPendingContainer()) {
+			removeRuntimeStatus();
+		}
+	});
 
 	let cachedPolicy: ResolvedSandboxPolicy | null = null;
 	let cachedCwd: string | null = null;
@@ -345,8 +418,8 @@ export default function mxcSandboxExtension(pi: ExtensionAPI) {
 		if (ctx.hasUI) {
 			ctx.ui.setStatus("mxc-sandbox", undefined);
 		}
-		removeRuntimeStatus();
 		await isoSession.dispose();
+		removeRuntimeStatus();
 		try {
 			fs.rmSync(sandboxTempDir, { recursive: true, force: true });
 		} catch {
